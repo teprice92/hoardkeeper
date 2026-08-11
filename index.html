@@ -719,6 +719,7 @@ aside .panel{ padding:14px 16px 18px; }
       <div class="row" style="margin-bottom:12px">
         <button id="undoBtn">&#8630; Undo Last Result</button>
         <button id="resetResultsBtn" class="danger">Reset All Results</button>
+        <button id="presentBtn" class="gold" title="Open the read-only scoreboard for a second screen">&#9634; Presentation Mode</button>
         <span id="progressInfo" class="muted"></span>
       </div>
 
@@ -1444,6 +1445,8 @@ function render(){
   const played = matchOrder.filter(id => M[id].winner !== null).length;
   $('#progressInfo').textContent = `${played} of ${total} matches resolved · ${decisions.length} undoable.`;
   $('#undoBtn').disabled = decisions.length === 0;
+
+  publish();   // keep any presentation screen in step with the bracket
 }
 
 /** The tournament is over when GF1 is won by the WB champion, or GF2 resolves. */
@@ -1491,6 +1494,116 @@ function loadState(){
     else { bracketMeta = null; render(); }
     toast('Tournament restored.');
   }catch(e){ toast('Saved data was unreadable.'); }
+}
+
+/* ==========================================================================
+   F2. PRESENTATION BROADCAST
+   --------------------------------------------------------------------------
+   display.html is a read-only scoreboard for a TV or projector. It is fed
+   through three channels at once, because no single one is reliable in every
+   situation this app gets used in:
+
+     1. postMessage to the window we opened  — the only one that works when the
+        app is running from a file:// URL, where separate documents get opaque
+        origins and share nothing.
+     2. BroadcastChannel                     — instant, for a display tab the
+        organiser opened by hand over http://.
+     3. localStorage + a poll on the far end — the safety net.
+
+   Everything downstream is a plain data snapshot; the display never reaches
+   into the bracket engine itself.
+   ========================================================================== */
+const LIVE_KEY = 'hoardkeeper.live';
+let displayWin = null;          // the window opened by the Presentation button
+let liveChannel = null;
+try { liveChannel = new BroadcastChannel('hoardkeeper'); } catch(e){ /* unsupported */ }
+
+let lastPrizeAwarded = null;    // {prize, winner} — shown on the display footer
+
+/** Build the compact, serialisable view of everything the display shows. */
+function snapshot(){
+  const snap = {
+    at: Date.now(),
+    timer: { left: timerLeft, total: timerTotal, running: timerRunning },
+    hasBracket: !!bracketMeta,
+    playerCount: players.length,
+    live: [], recent: [], standing: [], fallen: [],
+    champion: null,
+    progress: { played: 0, total: 0 },
+    lastPrize: lastPrizeAwarded
+  };
+  if (!bracketMeta) return snap;
+
+  // Loss tally drives who is still in the quest and who has fallen.
+  const losses = {};
+  for (const id of matchOrder){
+    const m = M[id];
+    if (m.winner === null) continue;
+    const loser = m.slots[1 - m.winner];
+    if (loser && loser !== BYE) losses[loser] = (losses[loser] || 0) + 1;
+  }
+
+  for (const id of matchOrder){
+    const m = M[id];
+    if (m.id === 'GF2' && m.slots[0] === null) continue;
+    const ready = m.slots[0] && m.slots[1] && m.slots[0] !== BYE && m.slots[1] !== BYE;
+    if (m.winner === null && ready){
+      snap.live.push({
+        label: m.label,
+        bracket: m.bracket,
+        a: nameOf(m.slots[0]),
+        b: nameOf(m.slots[1])
+      });
+    }
+  }
+
+  // decisions is chronological; matchOrder is not — so recent results come
+  // from the decision log, newest first.
+  snap.recent = decisions.slice(-7).reverse().map(d => {
+    const m = M[d.mid];
+    if (!m || m.winner === null) return null;
+    return { label: m.label, w: nameOf(m.slots[m.winner]), l: nameOf(m.slots[1 - m.winner]) };
+  }).filter(Boolean);
+
+  for (const p of players){
+    const L = losses[p.id] || 0;
+    (L >= 2 ? snap.fallen : snap.standing).push({ name: p.name, losses: L });
+  }
+  snap.standing.sort((a, b) => a.losses - b.losses || a.name.localeCompare(b.name));
+
+  const counted = matchOrder.filter(id => id !== 'GF2' || M.GF2.slots[0] !== null);
+  snap.progress.total  = counted.length;
+  snap.progress.played = counted.filter(id => M[id].winner !== null).length;
+
+  const champ = getChampion();
+  snap.champion = champ ? nameOf(champ) : null;
+  return snap;
+}
+
+/** Push the current snapshot down all three channels. */
+function publish(){
+  let snap;
+  try { snap = snapshot(); } catch(e){ return; }
+  if (liveChannel){ try { liveChannel.postMessage(snap); } catch(e){} }
+  try { localStorage.setItem(LIVE_KEY, JSON.stringify(snap)); } catch(e){}
+  if (displayWin && !displayWin.closed){
+    try { displayWin.postMessage({ __hoardkeeper: snap }, '*'); } catch(e){}
+  }
+}
+
+// A display window says hello as soon as it boots; answer with the state so it
+// never has to sit there empty waiting for the next change.
+window.addEventListener('message', e => {
+  if (e.data && e.data.__hoardkeeperHello) publish();
+});
+
+function openPresentation(){
+  displayWin = window.open('display.html', 'hoardkeeperDisplay');
+  if (!displayWin){ toast('Your browser blocked the pop-up — allow it for this page.'); return; }
+  // Belt and braces: the hello handshake usually wins, these cover a slow load.
+  setTimeout(publish, 300);
+  setTimeout(publish, 1200);
+  toast('Presentation window opened — drag it to your second screen.');
 }
 
 /* ==========================================================================
@@ -1700,6 +1813,10 @@ function spinWheel(){
 
 function announcePrize(idx){
   const prize = prizes[idx];
+  lastPrizeAwarded = {
+    prize:  prize.text || '(unnamed treasure)',
+    winner: pendingWinnerLine ? pendingWinnerLine.replace(/\s*approaches the hoard…$/, '') : ''
+  };
   $('#prizeWinnerLine').textContent = pendingWinnerLine || 'The wheel has spoken.';
   $('#prizeAnnounce').textContent = prize.text || '(unnamed treasure)';
   $('#prizeModal').classList.add('open');
@@ -1709,6 +1826,7 @@ function announcePrize(idx){
   [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.18, 'triangle', 0.06), i * 110));
 
   if (!reduceMotion()){ startFx(); burstCoins(55); }
+  publish();   // announce the treasure on the presentation screen too
 
   if ($('#removeOnWin').checked){
     prize.claimed = true;
@@ -1960,6 +2078,7 @@ function paintClock(){
   face.classList.toggle('over', timerLeft <= 0);
   const pct = Math.max(0, Math.min(1, timerLeft / timerTotal)) * 100;
   $('#clockBarFill').style.width = pct + '%';
+  publish();   // the display mirrors the clock
 }
 
 function tick(){
@@ -2109,6 +2228,7 @@ $('#generateBtn').onclick = () => {
 
 /* ---- bracket toolbar ---- */
 $('#undoBtn').onclick = undoLast;
+$('#presentBtn').onclick = openPresentation;
 $('#resetResultsBtn').onclick = () => {
   if (!bracketMeta) return;
   if (decisions.length && !confirm('Clear every recorded result? The pairings stay the same.')) return;
